@@ -1,0 +1,10 @@
+#!/bin/sh
+# Test stand-in for ykchalresp: deterministic 40-hex "HMAC" of the challenge ($3).
+d=$(dirname "$0")/build
+[ -e "$d/fail" ] && { echo "Yubikey core error: fake failure" >&2; exit 1; }
+[ -e "$d/hang" ] && exec sleep 10
+# busy: fail N times (count in file), like a key still busy after the FIDO touch.
+if [ -s "$d/busy" ] && [ "$(cat "$d/busy")" -gt 0 ]; then
+    echo $(( $(cat "$d/busy") - 1 )) > "$d/busy"; echo "Yubikey core error: timeout" >&2; exit 1
+fi
+printf '%s' "$3" | sha1sum | cut -c1-40
