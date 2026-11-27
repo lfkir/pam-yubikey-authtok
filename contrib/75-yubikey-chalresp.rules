@@ -1,0 +1,3 @@
+# Let group "yubikey" use the YubiKey OTP/chal-resp interface (libusb) before the user owns the seat
+# (at the GDM greeter the uaccess ACL belongs to the gdm user, not you).
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1050", RUN+="/usr/bin/setfacl -m g:yubikey:rw $env{DEVNAME}"
