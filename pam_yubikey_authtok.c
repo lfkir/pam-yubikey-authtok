@@ -26,33 +26,45 @@
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
 
+/* ---- Configuration -------------------------------------------------------
+ * YKCHALRESP_PATH, YK_SLOT and YK_TIMEOUT_MS may be overridden at compile time
+ * (the test build points them at a fake ykchalresp and a short timeout). */
+
+/* Absolute path of the ykchalresp binary; executed directly, never via PATH. */
 #ifndef YKCHALRESP_PATH
 #define YKCHALRESP_PATH "/usr/bin/ykchalresp"
 #endif
+/* ykchalresp slot option: HMAC-SHA1 challenge-response is configured in slot 2. */
 #ifndef YK_SLOT
 #define YK_SLOT "-2"
 #endif
+/* Max wall time for one ykchalresp run before it is killed (e.g. waiting on a touch). */
 #ifndef YK_TIMEOUT_MS
 #define YK_TIMEOUT_MS 5000
 #endif
 #define YK_RETRIES 5        /* key can be busy right after pam_u2f's FIDO touch */
-#define YK_RETRY_DELAY_MS 300
-#define SECRET_REL ".config/yubikey-keyring/secret.enc"
+#define YK_RETRY_DELAY_MS 300 /* pause between retries of a failed ykchalresp */
+#define SECRET_REL ".config/yubikey-keyring/secret.enc" /* relative to the user's home */
 #define PBKDF2_ITER 10000 /* must match setup-secret.sh */
-#define CHAL_HEX_LEN 64
-#define RESP_HEX_LEN 40
-#define MAX_BLOB 4096
+#define CHAL_HEX_LEN 64   /* challenge line: 32 random bytes as hex */
+#define RESP_HEX_LEN 40   /* HMAC-SHA1 response: 20 bytes as hex */
+#define MAX_BLOB 4096     /* upper bound on secret.enc size */
 #define MAGIC "YKA1\n" /* plaintext prefix: detects a wrong key (CBC padding alone passes ~1/256) */
 #define MAGIC_LEN 5
 
+/* Saved credentials of the calling process, so they can be restored after
+ * temporarily switching to the target user with drop_privs(). */
 struct privs {
-    uid_t euid;
-    gid_t egid;
-    int ngroups;
-    gid_t groups[64];
+    uid_t euid;       /* original effective uid */
+    gid_t egid;       /* original effective gid */
+    int ngroups;      /* number of saved supplementary groups; -1 = not changed */
+    gid_t groups[64]; /* original supplementary groups (only saved when root) */
 };
 
-/* Drop euid/egid/supplementary groups to the user; only touches groups when root. */
+/* Temporarily switch effective credentials to the target user so file access is
+ * checked as that user (not root). Saves the current ones in *p for restore_privs().
+ * Supplementary groups are only changed when running as root.
+ * Returns 0 on success, -1 on failure (logged). Call restore_privs() either way. */
 static int drop_privs(pam_handle_t *pamh, const struct passwd *pw, struct privs *p)
 {
     p->euid = geteuid();
@@ -72,6 +84,9 @@ static int drop_privs(pam_handle_t *pamh, const struct passwd *pw, struct privs 
     return 0;
 }
 
+/* Restore the credentials saved by drop_privs(). euid goes first: regaining root
+ * is what allows the egid and group changes that follow.
+ * Returns 0 on success, -1 on failure (logged at LOG_CRIT; caller must bail out). */
 static int restore_privs(pam_handle_t *pamh, const struct privs *p)
 {
     if (seteuid(p->euid) != 0 || setegid(p->egid) != 0 ||
@@ -82,7 +97,12 @@ static int restore_privs(pam_handle_t *pamh, const struct privs *p)
     return 0;
 }
 
-/* Read the blob as the user. Returns length, 0 if absent, -1 on error. */
+/* Read the whole secret file at `path` into buf (at most cap bytes).
+ * Meant to be called with privileges dropped to the user. Refuses symlinks,
+ * non-regular files, files not owned by the user, any group/other permission
+ * bits, and empty or oversized files.
+ * Returns the number of bytes read, 0 if the file does not exist (normal
+ * password login), or -1 on any other error (logged). */
 static ssize_t read_blob(pam_handle_t *pamh, const struct passwd *pw, const char *path,
                          unsigned char *buf, size_t cap)
 {
@@ -120,6 +140,7 @@ static ssize_t read_blob(pam_handle_t *pamh, const struct passwd *pw, const char
     return n;
 }
 
+/* Milliseconds elapsed since *t0 (a CLOCK_MONOTONIC timestamp). */
 static long ms_since(const struct timespec *t0)
 {
     struct timespec t;
@@ -127,8 +148,17 @@ static long ms_since(const struct timespec *t0)
     return (t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000;
 }
 
-/* Run ykchalresp fully dropped to the user. Writes RESP_HEX_LEN chars + NUL to resp.
- * Returns 0 on success, 1 if ykchalresp exited with an error (retryable), -1 otherwise. */
+/* Send the hex challenge `chal` to the YubiKey via `ykchalresp YK_SLOT -x <chal>`.
+ *
+ * Child: stdin is /dev/null, stdout and stderr go to one pipe, all other fds are
+ * closed, credentials are fully dropped to the user (groups, gid, uid; then it
+ * checks root cannot be regained), and ykchalresp is exec'd with a minimal env.
+ * Parent: reads the pipe until EOF, YK_TIMEOUT_MS or a full buffer, then
+ * SIGKILLs and reaps the child. Errors from ykchalresp are logged (sanitized).
+ *
+ * On success writes RESP_HEX_LEN hex chars + NUL to resp.
+ * Returns 0 on success, 1 if ykchalresp exited with an error (retryable, e.g. key
+ * busy), -1 otherwise (timeout, exec failure, bad output: not worth retrying). */
 static int yk_challenge(pam_handle_t *pamh, const struct passwd *pw, const char *chal,
                         char resp[RESP_HEX_LEN + 1])
 {
@@ -222,7 +252,11 @@ static int yk_challenge(pam_handle_t *pamh, const struct passwd *pw, const char 
     return rc;
 }
 
-/* Decrypt an `openssl enc -aes-256-cbc -pbkdf2` blob. Returns plaintext length or -1. */
+/* Decrypt `in` as produced by `openssl enc -aes-256-cbc -pbkdf2 -iter PBKDF2_ITER
+ * -salt` with passphrase `pass`. Input layout: "Salted__" | 8-byte salt | ciphertext.
+ * Key (32 bytes) and IV (16 bytes) come from PBKDF2-HMAC-SHA256(pass, salt).
+ * outcap must be >= inlen. Returns the plaintext length, or -1 on malformed input
+ * or bad padding (usually a wrong key; the caller still checks MAGIC). */
 static int decrypt(const char *pass, const unsigned char *in, size_t inlen,
                    unsigned char *out, size_t outcap)
 {
@@ -243,6 +277,12 @@ static int decrypt(const char *pass, const unsigned char *in, size_t inlen,
     return len;
 }
 
+/* PAM auth hook. Reads the user's secret.enc (as the user), gets the challenge
+ * response from the YubiKey (retrying while the key is busy), decrypts the
+ * keyring password and stores it as PAM_AUTHTOK for later modules such as
+ * pam_gnome_keyring.so. Module arguments are ignored.
+ * Returns PAM_SUCCESS when PAM_AUTHTOK was set, PAM_IGNORE on every failure
+ * so the login is never blocked. All secret buffers are wiped before return. */
 PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv)
 {
     (void)flags;
@@ -330,6 +370,8 @@ out:
     return ret;
 }
 
+/* PAM setcred hook: this module establishes no credentials; always succeeds so
+ * an `auth` stack entry does not fail the setcred phase. */
 PAM_EXTERN int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv)
 {
     (void)pamh;
